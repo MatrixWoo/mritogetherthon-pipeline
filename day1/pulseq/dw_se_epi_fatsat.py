@@ -7,8 +7,8 @@ with:
 1. Challenge C3 — spectrally selective chemical-shift fat saturation (CHESS) at
    -3.45 ppm followed by a 3-axis spoiler gradient played before every slice excitation.
 2. Multi-volume pipeline export (`stages/sequence/README.md`) — writes a single
-   common-TE `sequence.seq` (with `REP = 0 .. N_vol - 1`) together with FSL-format
-   `bvals` and `bvecs` files for Day 2 KomaMRI simulation and reconstruction.
+   common-TE `sequence.seq` (with `REP`, `SLC`, `NAV`, and `LIN` labels for KomaMRI /
+   ISMRMRD) together with FSL-format `bvals` and `bvecs` files for Day 2 simulation.
 
 | fat sat (-3.45 ppm) | fs spoil | 90° | gzr | nav +-+ | diff 1 | delayTE1 | cr | 180° | cr | diff 2 | delayTE2 | pre | EPI echo train |
                                    ^                                              ^                                        ^
@@ -50,38 +50,7 @@ def make_fat_sat_module(
     spoiler_cycles: float = 4.0,
     slice_thickness: float = 3e-3,
 ):
-    """Build a CHESS fat-saturation RF pulse (-3.45 ppm) and 3-axis spoiler gradients.
-
-    Parameters
-    ----------
-    system : pp.Opts
-        Scanner hardware limits.
-    b0 : float
-        Static magnetic field strength in Tesla (default 3.0 T).
-    fat_ppm : float
-        Chemical shift of fat relative to water in ppm (default -3.45 ppm).
-    flip_deg : float
-        Fat-saturation flip angle in degrees (default 90°).
-    bandwidth : float or None
-        Gaussian pulse bandwidth in Hz. Defaults to `0.45 * |fat_offset|`, which
-        gives >99.99% longitudinal water preservation at 0 Hz while saturating fat.
-    duration : float or None
-        RF pulse duration in seconds (rounded to gradient raster). Defaults to
-        `2.0 / bandwidth` (~10.1 ms at 3 T, ~20.2 ms at 1.5 T).
-    spoiler_cycles : float
-        Phase-winding cycles across `slice_thickness` per spoiler axis (default 4.0).
-    slice_thickness : float
-        Slice thickness in metres used to size spoiler area.
-
-    Returns
-    -------
-    rf_fs : SimpleNamespace
-        Spectrally selective Gaussian RF saturation pulse (`use='saturation'`).
-    fs_spoilers : list[SimpleNamespace]
-        Simultaneous spoiler trapezoids on x, y, and z axes.
-    fat_offset : float
-        Applied frequency offset in Hz.
-    """
+    """Build a CHESS fat-saturation RF pulse (-3.45 ppm) and 3-axis spoiler gradients."""
     for name, val in (
         ('b0', b0),
         ('fat_ppm', fat_ppm),
@@ -101,9 +70,8 @@ def make_fat_sat_module(
         raise ValueError(f'slice_thickness must be positive, got {slice_thickness}')
 
     rast = system.grad_raster_time
-    # Frequency offset in Hz (applied via freq_offset rather than freq_ppm so
-    # simulators like KomaMRI / MRzero and all Pulseq interpreters apply it uniformly
-    # without double-counting on Pulseq 1.5 scanners).
+    # Apply offset via freq_offset (Hz) rather than freq_ppm so simulators (KomaMRI, MRzero)
+    # and all Pulseq interpreters apply it uniformly without double-counting on Pulseq 1.5.
     fat_offset = fat_ppm * 1e-6 * system.gamma * b0
     if abs(fat_offset) == 0:
         raise ValueError('fat_ppm must be non-zero for spectral fat saturation')
@@ -132,8 +100,7 @@ def make_fat_sat_module(
         system=system,
     )
 
-    # Gentle 3-axis spoiler (50% max grad/slew) to dephase excited fat signal
-    # with minimal eddy-current / PNS burden.
+    # Gentle 3-axis spoiler (50% max grad/slew) to dephase excited fat magnetization.
     spoiler_area = spoiler_cycles / slice_thickness
     fs_spoilers = [
         pp.make_trapezoid(
@@ -148,22 +115,56 @@ def make_fat_sat_module(
     return rf_fs, fs_spoilers, fat_offset
 
 
-def _normalise_diff_protocol(b_values, b_vecs=None, *, default_axis='x', cycle_dirs=False):
-    """Validate and normalise `(b_values, b_vecs)` to `(n_vols,)` and `(n_vols, 3)`."""
-    b_arr = np.atleast_1d(np.asarray(b_values, dtype=float)).ravel()
+def _resolve_axis(diff_axis) -> np.ndarray:
+    """Resolve `'x'|'y'|'z'` or a 3-element sequence into a unit 3-vector."""
+    axis_map = {'x': (1.0, 0.0, 0.0), 'y': (0.0, 1.0, 0.0), 'z': (0.0, 0.0, 1.0)}
+    raw = axis_map[diff_axis] if isinstance(diff_axis, str) and diff_axis in axis_map else diff_axis
+    vec = np.asarray(raw, dtype=float).ravel()
+    if vec.size != 3 or not np.all(np.isfinite(vec)):
+        raise ValueError(f'diff_axis must be "x", "y", "z", or a finite 3-vector, got {diff_axis!r}')
+    norm = float(np.linalg.norm(vec))
+    if norm <= 0:
+        raise ValueError('diff_axis must have non-zero norm')
+    return vec / norm
+
+
+def _load_fsl_bvals(path: Path) -> np.ndarray:
+    """Load an FSL-format `bvals` file (single row or single column)."""
+    raw = np.loadtxt(path, dtype=float)
+    if raw.ndim > 1 and not (raw.ndim == 2 and 1 in raw.shape):
+        raise ValueError(f'Expected 1D FSL bvals (single row or column), got shape {raw.shape} in {path}')
+    return np.atleast_1d(raw).ravel().astype(float)
+
+
+def _normalise_diff_protocol(
+    b_values,
+    b_vecs=None,
+    *,
+    default_axis='x',
+    cycle_dirs=False,
+    bvecs_layout: str = 'auto',
+):
+    """Validate and normalise `(b_values, b_vecs)` to `(n_vols,)` and `(n_vols, 3)`.
+
+    Parameters
+    ----------
+    bvecs_layout : {'auto', 'fsl', 'rows'}
+        `'fsl'` expects `(3, n_vols)` (FSL convention: 3 lines x N columns);
+        `'rows'` expects `(n_vols, 3)`; `'auto'` infers non-square shapes and
+        rejects ambiguous `3x3` inputs so orientation is never guessed silently.
+    """
+    b_raw = np.asarray(b_values, dtype=float)
+    if b_raw.ndim > 1 and not (b_raw.ndim == 2 and 1 in b_raw.shape):
+        raise ValueError(f'b_values must be 1D, got shape {b_raw.shape}')
+    b_arr = np.atleast_1d(b_raw).ravel()
     if b_arr.size == 0 or not (np.all(np.isfinite(b_arr)) and np.all(b_arr >= 0)):
         raise ValueError('b_values must be non-empty finite non-negative numbers')
 
-    axis_map = {'x': (1.0, 0.0, 0.0), 'y': (0.0, 1.0, 0.0), 'z': (0.0, 0.0, 1.0)}
     cardinals = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
     n_vols = len(b_arr)
 
     if b_vecs is None:
-        base_dir = np.asarray(axis_map.get(default_axis, default_axis), dtype=float)
-        base_norm = np.linalg.norm(base_dir)
-        if base_norm <= 0 or not np.all(np.isfinite(base_dir)):
-            raise ValueError(f'Invalid default_axis: {default_axis}')
-        base_dir = base_dir / base_norm
+        base_dir = _resolve_axis(default_axis)
         vecs = np.zeros((n_vols, 3), dtype=float)
         dw_count = 0
         for i, bv in enumerate(b_arr):
@@ -172,6 +173,9 @@ def _normalise_diff_protocol(b_values, b_vecs=None, *, default_axis='x', cycle_d
                 dw_count += 1
         return b_arr, vecs
 
+    if bvecs_layout not in ('auto', 'fsl', 'rows'):
+        raise ValueError(f'bvecs_layout must be "auto", "fsl", or "rows", got {bvecs_layout!r}')
+
     v_arr = np.asarray(b_vecs, dtype=float)
     if v_arr.ndim == 1:
         if n_vols == 1 and v_arr.size == 3:
@@ -179,20 +183,25 @@ def _normalise_diff_protocol(b_values, b_vecs=None, *, default_axis='x', cycle_d
         else:
             raise ValueError(f'b_vecs shape {v_arr.shape} incompatible with {n_vols} volumes')
     elif v_arr.ndim == 2:
-        # Accept either FSL (3, n_vols) or row-wise (n_vols, 3).
-        if v_arr.shape == (3, n_vols) and n_vols != 3:
+        if bvecs_layout == 'fsl':
+            if v_arr.shape != (3, n_vols):
+                raise ValueError(f'FSL b_vecs must have shape (3, {n_vols}), got {v_arr.shape}')
             v_arr = v_arr.T
-        elif v_arr.shape == (n_vols, 3):
-            pass
-        elif v_arr.shape == (3, 3):
-            # Ambiguous 3x3: FSL convention stores 3 rows (x, y, z) x N columns.
-            # If column norms match zero-on-b0 better than row norms, transpose.
-            col_zero_ok = all((np.linalg.norm(v_arr[:, i]) == 0) == (b_arr[i] == 0) for i in range(3))
-            row_zero_ok = all((np.linalg.norm(v_arr[i, :]) == 0) == (b_arr[i] == 0) for i in range(3))
-            if col_zero_ok and not row_zero_ok:
-                v_arr = v_arr.T
+        elif bvecs_layout == 'rows':
+            if v_arr.shape != (n_vols, 3):
+                raise ValueError(f'Row-wise b_vecs must have shape ({n_vols}, 3), got {v_arr.shape}')
         else:
-            raise ValueError(f'b_vecs shape {v_arr.shape} must be (3, {n_vols}) or ({n_vols}, 3)')
+            if v_arr.shape == (3, 3) and n_vols == 3:
+                raise ValueError(
+                    'Ambiguous 3x3 b_vecs array; pass bvecs_layout="fsl" (3 rows x N cols) '
+                    'or bvecs_layout="rows" (N rows x 3 cols).'
+                )
+            if v_arr.shape == (3, n_vols):
+                v_arr = v_arr.T
+            elif v_arr.shape == (n_vols, 3):
+                pass
+            else:
+                raise ValueError(f'b_vecs shape {v_arr.shape} must be (3, {n_vols}) or ({n_vols}, 3)')
     else:
         raise ValueError(f'b_vecs must be 2D, got shape {v_arr.shape}')
 
@@ -228,37 +237,45 @@ def write_fsl_bvals_bvecs(out_dir: str | Path, b_values, b_vecs):
     return bvals_file, bvecs_file
 
 
+def _measure_volume_b_matrix(wave, t0: float, tr0: float, te: float, dt: float = 1e-6) -> np.ndarray:
+    """Integrate the 3x3 diffusion b-matrix (s/mm^2) from t0 to t0 + te (sign flip at tr0)."""
+    tt = np.arange(t0, t0 + te, dt)
+    gt = np.array(
+        [np.interp(tt, wave[a][0], wave[a][1], left=0.0, right=0.0) if wave[a].size else 0.0 * tt for a in range(3)]
+    )
+    gt[:, tt > tr0] *= -1.0
+    kt = np.cumsum(gt, axis=1) * dt
+    return (2.0 * np.pi) ** 2 * (kt @ kt.T) * dt * 1e-6
+
+
 def verify_multivolume_bvalues(seq: pp.Sequence, b_values, b_vecs, te: float, n_slices: int) -> None:
     """Verify every volume in a multi-volume `.seq` achieves its target b-value along `bvec`."""
     wave = seq.waveforms_and_times()[0]
     _, _, tExc, tRef, _ = seq.calculate_kspace()
     n_vols = len(b_values)
-    assert len(tExc) == n_vols * n_slices, f'Expected {n_vols * n_slices} excitations, got {len(tExc)}'
-    assert len(tRef) == n_vols * n_slices, f'Expected {n_vols * n_slices} refocusing pulses, got {len(tRef)}'
+    if len(tExc) != n_vols * n_slices:
+        raise RuntimeError(f'Expected {n_vols * n_slices} excitations, got {len(tExc)}')
+    if len(tRef) != n_vols * n_slices:
+        raise RuntimeError(f'Expected {n_vols * n_slices} refocusing pulses, got {len(tRef)}')
 
     for iVol in range(n_vols):
         idx0 = iVol * n_slices
-        t0, tr0 = float(tExc[idx0]), float(tRef[idx0])
-        tt = np.arange(t0, t0 + te, 1e-6)
-        gt = np.array(
-            [np.interp(tt, wave[a][0], wave[a][1], left=0.0, right=0.0) if wave[a].size else 0.0 * tt for a in range(3)]
-        )
-        gt[:, tt > tr0] *= -1.0
-        kt = np.cumsum(gt, axis=1) * 1e-6
-        bMat = (2.0 * np.pi) ** 2 * (kt @ kt.T) * 1e-12  # s/mm^2
+        bMat = _measure_volume_b_matrix(wave, float(tExc[idx0]), float(tRef[idx0]), te)
         b_target = float(b_values[iVol])
         if b_target > 0:
             n = np.asarray(b_vecs[iVol], dtype=float)
             n = n / np.linalg.norm(n)
             b_meas = float(n @ bMat @ n)
-            tol = max(5.0, 0.03 * b_target)
-            assert abs(b_meas - b_target) <= tol, (
-                f'Volume {iVol}: measured b={b_meas:.1f} vs target {b_target:g} s/mm^2'
-            )
-            print(f'  [PASS] vol {iVol}: b = {b_meas:.1f} s/mm^2 (target {b_target:g}) along {np.round(n, 3)}')
+            tol = max(1.0, 0.02 * b_target)
+            if abs(b_meas - b_target) > tol:
+                raise RuntimeError(
+                    f'Volume {iVol}: measured b={b_meas:.2f} vs target {b_target:g} s/mm^2 (tol ±{tol:.2f})'
+                )
+            print(f'  [PASS] vol {iVol}: b = {b_meas:.2f} s/mm^2 (target {b_target:g}) along {np.round(n, 3)}')
         else:
             b_trace = float(np.trace(bMat))
-            assert b_trace < 5.0, f'Volume {iVol} (b=0): unexpected imaging b={b_trace:.2f} s/mm^2'
+            if b_trace >= 5.0:
+                raise RuntimeError(f'Volume {iVol} (b=0): unexpected imaging b={b_trace:.2f} s/mm^2')
             print(f'  [PASS] vol {iVol}: b = 0 baseline (imaging-gradient b = {b_trace:.2f} s/mm^2)')
 
 
@@ -280,10 +297,11 @@ def main(
     tr: float = 8.0,
     n_reps: int = 1,
     b_value: float = 500,
-    diff_axis: str | tuple[float, float, float] = 'x',
+    diff_axis: str | tuple[float, float, float] | list[float] = 'x',
     # ---- optional multi-volume protocol (overrides b_value / diff_axis / n_reps) ----
     b_values=None,
     b_vecs=None,
+    bvecs_layout: str = 'auto',
     cycle_dirs: bool = False,
     export_fsl_dir: str | Path | None = None,
     # ---- fat suppression (CHESS) ----
@@ -305,12 +323,14 @@ def main(
     multi_vol = b_values is not None
     if multi_vol:
         vol_bvals, vol_bvecs = _normalise_diff_protocol(
-            b_values, b_vecs, default_axis=diff_axis, cycle_dirs=cycle_dirs
+            b_values, b_vecs, default_axis=diff_axis, cycle_dirs=cycle_dirs, bvecs_layout=bvecs_layout
         )
+        single_dir_def = None
     else:
-        axis_map = {'x': (1.0, 0.0, 0.0), 'y': (0.0, 1.0, 0.0), 'z': (0.0, 0.0, 1.0)}
-        d_single = np.asarray(axis_map.get(diff_axis, diff_axis), dtype=float)
-        d_single = d_single / np.linalg.norm(d_single)
+        if not np.isfinite(b_value) or b_value < 0:
+            raise ValueError(f'b_value must be finite and non-negative, got {b_value}')
+        d_single = _resolve_axis(diff_axis)
+        single_dir_def = d_single
         vol_bvals = np.full(n_reps, float(b_value), dtype=float)
         vol_bvecs = np.tile(d_single if b_value > 0 else np.zeros(3), (n_reps, 1))
 
@@ -506,7 +526,7 @@ def main(
     print(f'slices: {n_slices}, positions {np.round(slicePos * 1e3, 2)} mm, acquisition order {sliceOrder}')
 
     # ======================================================================================
-    # STEP 8 & 9: common TE and Stejskal-Tanner diffusion gradients per volume
+    # STEP 8 & 9: common TE (integer raster ticks) & cross-term-calibrated diffusion gradients
     # ======================================================================================
     dExc = pp.calc_duration(rfexc, gz_ex)
     dGzr = pp.calc_duration(gzr_ex)
@@ -519,92 +539,239 @@ def main(
 
     tExcRefMin = (dExc - tExc) + dGzr + dNav + dCr + tRef
     tRefEchoMin = (dRef - tRef) + dCr + dPre + (nYpre + 0.5) * dRO
-    teMinNoDiff = 2 * max(tExcRefMin, tRefEchoMin)
+    teMinNoDiff = 2.0 * max(tExcRefMin, tRefEchoMin)
     print(f'TE min (without diffusion): {teMinNoDiff * 1e3:.2f} ms')
 
-    def bValue(g, rise, flat, bigDelta):
-        smallDelta = rise + flat
-        b = (2 * np.pi * g) ** 2 * (
-            smallDelta**2 * (bigDelta - smallDelta / 3) + rise**3 / 30 - smallDelta * rise**2 / 6
+    # Per-axis slew limit applies to each physical axis independently: peak amplitude on the
+    # limiting axis is system.max_grad, so the ramp time is identical for cardinal and oblique dirs.
+    riseDiffTicks = int(np.ceil(system.max_grad / system.max_slew / rast - 1e-12))
+    riseDiff = riseDiffTicks * rast
+
+    def _te_ticks_layout(te_cand: float):
+        """Convert candidate TE to exact integer raster-tick gaps and realized echo time."""
+        g1_ticks = int(np.round((te_cand / 2.0 - tExcRefMin) / rast))
+        g2_ticks = int(np.round((te_cand / 2.0 - tRefEchoMin) / rast))
+        d_diff_ticks = min(g1_ticks, g2_ticks)
+        g1 = g1_ticks * rast
+        g2 = g2_ticks * rast
+        t_ref_rel = tExcRefMin + g1
+        t_echo_rel = t_ref_rel + tRefEchoMin + g2
+        # 2 * t_ref_rel matches check_seq's 180° center check; t_echo_rel matches k=0 echo time.
+        return g1_ticks, g2_ticks, d_diff_ticks, t_ref_rel, t_echo_rel
+
+    def _build_bg_k_trajectory(g1_ticks: int, g2_ticks: int):
+        """Build 1-slice b=0 background k-space trajectory k_bg(t) (cycles/m) on 1 us grid."""
+        tmp = pp.Sequence(system)
+        tmp.add_block(rfexc, gz_ex)
+        tmp.add_block(gzr_ex)
+        if nNav > 0:
+            tmp.add_block(navPre)
+            for iNav in range(nNav):
+                tmp.add_block(ro if iNav % 2 == 0 else roNeg, adc)
+            tmp.add_block(navRew)
+        if g1_ticks > 0:
+            tmp.add_block(pp.make_delay(g1_ticks * rast))
+        tmp.add_block(cr)
+        tmp.add_block(rfref, gz_ref)
+        tmp.add_block(cr)
+        if g2_ticks > 0:
+            tmp.add_block(pp.make_delay(g2_ticks * rast))
+        tmp.add_block(*prePhasers)
+        for iLine in range(nYpre + 1):
+            roLine = ro if iLine % 2 == 0 else roNeg
+            if iLine == 0:
+                tmp.add_block(roLine, byUp, adc)
+            elif iLine == nYmeas - 1:
+                tmp.add_block(roLine, byDown, adc)
+            else:
+                tmp.add_block(roLine, byDownUp, adc)
+
+        wave = tmp.waveforms_and_times()[0]
+        t_ref_rel = tExcRefMin + g1_ticks * rast
+        te_rel = t_ref_rel + tRefEchoMin + g2_ticks * rast
+        dt = 1e-6
+        tt = np.arange(tExc, tExc + te_rel, dt)
+        gt = np.array(
+            [np.interp(tt, wave[a][0], wave[a][1], left=0.0, right=0.0) if wave[a].size else 0.0 * tt for a in range(3)]
         )
-        return b * 1e-6
+        gt[:, tt > (tExc + t_ref_rel)] *= -1.0
+        kt = np.cumsum(gt, axis=1) * dt  # (3, T) cycles/m
+        return tt, kt, dt
 
-    def diffTiming(teX, riseDiffLocal):
-        gap1 = teX / 2 - tExcRefMin
-        gap2 = teX / 2 - tRefEchoMin
-        dDiffLocal = np.floor(min(gap1, gap2) / rast) * rast
-        flatDiffLocal = dDiffLocal - 2 * riseDiffLocal
-        bigDeltaLocal = gap1 + 2 * dCr + dRef
-        return dDiffLocal, flatDiffLocal, bigDeltaLocal
+    def _unit_diff_k_scalar(tt: np.ndarray, g1_ticks: int, d_diff_ticks: int, dt: float) -> np.ndarray:
+        """Unit-amplitude (1 Hz/m) Stejskal-Tanner trapezoid pair k(t) (cycles/m per Hz/m)."""
+        t_rel = tt - tExc
+        t_ref_rel = tExcRefMin + g1_ticks * rast
+        t1_start = (dExc - tExc) + dGzr + dNav
+        t2_start = t_ref_rel + (dRef - tRef) + dCr
+        d_diff = d_diff_ticks * rast
+        flat = d_diff - 2.0 * riseDiff
 
-    def min_te_for_vol(b_val, d_dir):
-        if b_val <= 0:
-            return float(np.ceil(teMinNoDiff / 1e-4) * 1e-4)
-        gMaxLocal = system.max_grad / np.max(np.abs(d_dir))
-        riseLocal = np.ceil(gMaxLocal / system.max_slew / rast) * rast
-        teNeed = float(np.ceil(teMinNoDiff / 1e-4) * 1e-4)
-        while True:
-            _, fD, bD = diffTiming(teNeed, riseLocal)
-            if fD >= 0 and bValue(gMaxLocal, riseLocal, fD, bD) >= b_val:
-                return teNeed
-            teNeed += 1e-4
+        def _trap_unit(t_arr, t0):
+            u = t_arr - t0
+            out = np.zeros_like(u)
+            m_up = (u >= 0.0) & (u < riseDiff)
+            m_fl = (u >= riseDiff) & (u <= riseDiff + flat)
+            m_dn = (u > riseDiff + flat) & (u <= d_diff)
+            out[m_up] = u[m_up] / riseDiff
+            out[m_fl] = 1.0
+            out[m_dn] = (d_diff - u[m_dn]) / riseDiff
+            return out
 
-    te_required = max(min_te_for_vol(bv, dv) for bv, dv in zip(vol_bvals, vol_bvecs))
-    if te is None or (isinstance(te, str) and te.lower() == 'min'):
-        te_val = te_required
-        print(f'auto common TE = {te_val * 1e3:.2f} ms (shortest TE satisfying all {n_vols} volume(s))')
-    else:
-        te_val = float(te)
-        if te_val < teMinNoDiff:
-            raise ValueError(f'TE = {te_val * 1e3:.1f} ms is too short, minimum is {teMinNoDiff * 1e3:.2f} ms')
-        if te_val + 1e-9 < te_required:
-            raise ValueError(
-                f'TE = {te_val * 1e3:.1f} ms is too short for protocol (max b = {vol_bvals.max():g} s/mm^2), '
-                f'minimum common TE is {te_required * 1e3:.1f} ms'
+        g_u = _trap_unit(t_rel, t1_start) - _trap_unit(t_rel, t2_start)
+        return np.cumsum(g_u) * dt
+
+    def _solve_calibrated_g(b_target: float, d_dir: np.ndarray, kt_bg: np.ndarray, ku: np.ndarray, dt: float):
+        """Solve exact quadratic b(G) = a*G^2 + c*G + d = b_target including imaging cross-terms."""
+        scale = (2.0 * np.pi) ** 2 * dt * 1e-6
+        k_bg_proj = d_dir @ kt_bg
+        a = float(scale * np.dot(ku, ku))
+        c = float(2.0 * scale * np.dot(k_bg_proj, ku))
+        d = float(scale * np.dot(k_bg_proj, k_bg_proj))
+        g_max = system.max_grad / float(np.max(np.abs(d_dir)))
+        b_max_actual = a * g_max * g_max + c * g_max + d
+        if b_target <= d:
+            return 0.0, b_max_actual, g_max
+        disc = c * c - 4.0 * a * (d - b_target)
+        if a <= 0.0 or disc < 0.0:
+            return np.inf, b_max_actual, g_max
+        g_req = (-c + np.sqrt(disc)) / (2.0 * a)
+        return float(g_req), float(b_max_actual), float(g_max)
+
+    def _is_te_feasible(te_cand: float):
+        """Return (ok, details) checking exact integer-tick timing + cross-term calibrated b."""
+        g1_ticks, g2_ticks, d_diff_ticks, t_ref_rel, t_echo_rel = _te_ticks_layout(te_cand)
+        if g1_ticks < 0 or g2_ticks < 0:
+            return False, None
+        has_dw = bool(np.any(vol_bvals > 0))
+        if has_dw and (d_diff_ticks < 2 * riseDiffTicks):
+            return False, None
+
+        tt, kt_bg, dt = _build_bg_k_trajectory(g1_ticks, g2_ticks)
+        ku = _unit_diff_k_scalar(tt, g1_ticks, d_diff_ticks, dt) if has_dw else None
+        solved = []
+        for b_val, d_dir in zip(vol_bvals, vol_bvecs):
+            if b_val <= 0:
+                solved.append((0.0, 0.0, 0.0))
+            else:
+                g_req, b_max_act, g_max = _solve_calibrated_g(b_val, d_dir, kt_bg, ku, dt)
+                if g_req > g_max * (1.0 + 1e-9):
+                    return False, (b_val, b_max_act)
+                solved.append((min(g_req, g_max), b_max_act, g_max))
+        return True, (g1_ticks, g2_ticks, d_diff_ticks, t_ref_rel, t_echo_rel, solved)
+
+    def _find_min_te_realized() -> tuple[float, tuple]:
+        """Find shortest raster-aligned TE (2*rast = 20 us step) via exponential + binary search."""
+        start_half_ticks = max(
+            int(np.ceil(tExcRefMin / rast - 1e-12)),
+            int(np.ceil(tRefEchoMin / rast - 1e-12)),
+        )
+        if np.any(vol_bvals > 0):
+            start_half_ticks = max(
+                start_half_ticks,
+                int(np.ceil((max(tExcRefMin, tRefEchoMin) + 2.0 * riseDiff) / rast - 1e-12)),
             )
 
-    # Precompute diffusion gradients and TE delays for every volume (all share identical dSlice)
-    vol_specs = []
-    gap1_raster = np.round((te_val / 2 - tExcRefMin) / rast) * rast
-    gap2_raster = np.round((te_val / 2 - tRefEchoMin) / rast) * rast
+        ok0, info0 = _is_te_feasible(2.0 * start_half_ticks * rast)
+        if ok0:
+            return 2.0 * start_half_ticks * rast, info0
+
+        # Exponentially bracket an upper bound, then binary search to the exact minimum tick.
+        lo = start_half_ticks
+        step = 32
+        hi = lo + step
+        best_info = None
+        while hi <= 50000:
+            ok_hi, info_hi = _is_te_feasible(2.0 * hi * rast)
+            if ok_hi:
+                best_info = info_hi
+                break
+            lo = hi
+            step *= 2
+            hi = min(50000, lo + step)
+        else:
+            raise ValueError('Could not find a feasible TE below 1.0 s for the requested protocol')
+
+        if best_info is None:
+            ok_hi, best_info = _is_te_feasible(2.0 * hi * rast)
+            if not ok_hi:
+                raise ValueError('Could not find a feasible TE below 1.0 s for the requested protocol')
+
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            ok_mid, info_mid = _is_te_feasible(2.0 * mid * rast)
+            if ok_mid:
+                hi = mid
+                best_info = info_mid
+            else:
+                lo = mid
+
+        return 2.0 * hi * rast, best_info
+
+    if te is None or (isinstance(te, str) and te.lower() == 'min'):
+        te_req, layout_info = _find_min_te_realized()
+        g1_ticks, g2_ticks, d_diff_ticks, t_ref_rel, t_echo_rel, solved_vols = layout_info
+        te_realized = 2.0 * t_ref_rel
+        print(f'auto common TE = {te_realized * 1e3:.3f} ms (shortest TE satisfying all {n_vols} volume(s))')
+    else:
+        te_req = float(te)
+        if not np.isfinite(te_req) or te_req < teMinNoDiff - 1e-9:
+            raise ValueError(f'TE = {te_req * 1e3:.2f} ms is too short, minimum is {teMinNoDiff * 1e3:.2f} ms')
+        ok_te, info = _is_te_feasible(te_req)
+        if not ok_te:
+            te_min_need, min_info = _find_min_te_realized()
+            te_min_realized = 2.0 * min_info[3]
+            extra = ''
+            if isinstance(info, tuple) and len(info) == 2:
+                extra = f' (b = {info[0]:g} s/mm^2 exceeds max {info[1]:.0f} s/mm^2)'
+            raise ValueError(
+                f'TE = {te_req * 1e3:.2f} ms is too short{extra}, minimum common TE is {te_min_realized * 1e3:.2f} ms'
+            )
+        g1_ticks, g2_ticks, d_diff_ticks, t_ref_rel, t_echo_rel, solved_vols = info
+        te_realized = 2.0 * t_ref_rel
+        if abs(te_realized - te_req) > 1e-6:
+            print(f'TE requested {te_req * 1e3:.3f} ms -> raster-realized {te_realized * 1e3:.3f} ms')
+
+    # Precompute diffusion trapezoids & TE delays for every volume (all share identical dSlice)
+    gap1_raster = g1_ticks * rast
+    gap2_raster = g2_ticks * rast
     dSlice = dFatSat + dExc + dGzr + dNav + gap1_raster + 2 * dCr + dRef + gap2_raster + dPre + nYmeas * dRO
 
-    for iVol, (b_val, d_dir) in enumerate(zip(vol_bvals, vol_bvecs)):
+    dDiff_dw = d_diff_ticks * rast
+    flatDiff_dw = dDiff_dw - 2.0 * riseDiff
+    bigDelta_dw = gap1_raster + 2.0 * dCr + dRef
+    vol_specs = []
+
+    for iVol, ((b_val, d_dir), (gDiff, _, _)) in enumerate(zip(zip(vol_bvals, vol_bvecs), solved_vols)):
         diffGrads = []
-        dDiff = 0.0
-        if b_val > 0:
-            gDiffMax = system.max_grad / np.max(np.abs(d_dir))
-            riseDiff = np.ceil(gDiffMax / system.max_slew / rast) * rast
-            dDiff, flatDiff, bigDelta = diffTiming(te_val, riseDiff)
-            bMax = bValue(gDiffMax, riseDiff, flatDiff, bigDelta) if flatDiff >= 0 else 0.0
-            if bMax < b_val:
-                raise ValueError(
-                    f'Volume {iVol}: b = {b_val:g} s/mm^2 not reachable at TE = {te_val * 1e3:.1f} ms '
-                    f'(max {bMax:.0f} s/mm^2), minimum TE is {min_te_for_vol(b_val, d_dir) * 1e3:.1f} ms'
-                )
-            gDiff = gDiffMax * np.sqrt(b_val / bMax)
+        if b_val > 0 and gDiff > 0:
             for ch, n_comp in zip('xyz', d_dir):
                 if abs(n_comp) > 1e-6:
                     diffGrads.append(
                         pp.make_trapezoid(
-                            channel=ch, amplitude=gDiff * n_comp, rise_time=riseDiff, flat_time=flatDiff, system=system
+                            channel=ch, amplitude=gDiff * n_comp, rise_time=riseDiff, flat_time=flatDiff_dw, system=system
                         )
                     )
+            delayTE1 = (g1_ticks - d_diff_ticks) * rast
+            delayTE2 = (g2_ticks - d_diff_ticks) * rast
             if (not multi_vol) or iVol < 6 or iVol == n_vols - 1:
                 print(
                     f'diffusion vol {iVol}: b = {b_val:g} s/mm^2, dir = {np.round(d_dir, 3)}, '
-                    f'G = {gDiff / system.gamma * 1e3:.1f} mT/m, delta = {(riseDiff + flatDiff) * 1e3:.2f} ms, '
-                    f'Delta = {bigDelta * 1e3:.2f} ms'
+                    f'G = {gDiff / system.gamma * 1e3:.1f} mT/m, delta = {(riseDiff + flatDiff_dw) * 1e3:.2f} ms, '
+                    f'Delta = {bigDelta_dw * 1e3:.2f} ms'
                 )
-        elif multi_vol:
-            print(f'diffusion vol {iVol}: b = 0 baseline (common TE = {te_val * 1e3:.2f} ms)')
+        else:
+            delayTE1 = gap1_raster
+            delayTE2 = gap2_raster
+            if multi_vol:
+                print(f'diffusion vol {iVol}: b = 0 baseline (common TE = {te_realized * 1e3:.2f} ms)')
 
-        delayTE1 = np.round((te_val / 2 - tExcRefMin - dDiff) / rast) * rast
-        delayTE2 = np.round((te_val / 2 - tRefEchoMin - dDiff) / rast) * rast
+        d_diff_used = dDiff_dw if diffGrads else 0.0
         dSlice_vol = (
-            dFatSat + dExc + dGzr + dNav + 2 * dDiff + delayTE1 + 2 * dCr + dRef + delayTE2 + dPre + nYmeas * dRO
+            dFatSat + dExc + dGzr + dNav + 2 * d_diff_used + delayTE1 + 2 * dCr + dRef + delayTE2 + dPre + nYmeas * dRO
         )
-        assert abs(dSlice_vol - dSlice) < 1e-9, f'Volume {iVol} dSlice mismatch ({dSlice_vol} vs {dSlice})'
+        if abs(dSlice_vol - dSlice) > 1e-9:
+            raise RuntimeError(f'Volume {iVol} dSlice mismatch ({dSlice_vol} vs {dSlice})')
         vol_specs.append((diffGrads, delayTE1, delayTE2))
 
     # ======================================================================================
@@ -624,7 +791,7 @@ def main(
     )
 
     # ======================================================================================
-    # STEP 11: build the sequence (one volume after the other, REP = 0 .. n_vols - 1)
+    # STEP 11: build the sequence (one volume after the other; sets REP, SLC, NAV, LIN)
     # ======================================================================================
     phaseExc0 = rfexc.phase_offset
     phaseRef0 = rfref.phase_offset
@@ -653,13 +820,19 @@ def main(
                 pp.make_label(label='REP', type='SET', value=iVol),
             ]
 
-            # --- navigators (ky = 0, label NAV), then rewind kx ---
+            # --- navigators (ky = 0, label NAV = True), then rewind kx ---
             if nNav > 0:
                 seq.add_block(navPre)
                 for iNav in range(nNav):
                     roNav = ro if iNav % 2 == 0 else roNeg
                     if iNav == 0:
-                        seq.add_block(roNav, adc, *sliceLabels, pp.make_label(label='NAV', type='SET', value=True))
+                        seq.add_block(
+                            roNav,
+                            adc,
+                            *sliceLabels,
+                            pp.make_label(label='NAV', type='SET', value=True),
+                            pp.make_label(label='LIN', type='SET', value=0),
+                        )
                         sliceLabels = []
                     else:
                         seq.add_block(roNav, adc)
@@ -682,31 +855,76 @@ def main(
             if delayTE2 > 0:
                 seq.add_block(pp.make_delay(delayTE2))
 
-            # --- EPI echo train ---
+            # --- EPI echo train (LIN = 0-based PE grid index: nYmeas-1 down to 0, center at n_y//2) ---
             seq.add_block(*prePhasers)
             for iLine in range(nYmeas):
                 roLine = ro if iLine % 2 == 0 else roNeg
+                pe_line = (n_y // 2) + (nYpre - iLine)
+                lin_lbl = pp.make_label(label='LIN', type='SET', value=pe_line)
                 if iLine == 0:
-                    seq.add_block(roLine, byUp, adc, *sliceLabels, pp.make_label(label='NAV', type='SET', value=False))
+                    seq.add_block(
+                        roLine,
+                        byUp,
+                        adc,
+                        *sliceLabels,
+                        pp.make_label(label='NAV', type='SET', value=False),
+                        lin_lbl,
+                    )
                 elif iLine == nYmeas - 1:
-                    seq.add_block(roLine, byDown, adc)
+                    seq.add_block(roLine, byDown, adc, lin_lbl)
                 else:
-                    seq.add_block(roLine, byDownUp, adc)
+                    seq.add_block(roLine, byDownUp, adc, lin_lbl)
 
             # --- fill up to TR / n_slices ---
             if delayTR > 0:
                 seq.add_block(pp.make_delay(delayTR))
 
     # ======================================================================================
-    # STEP 12: checks, plots, definitions, export
+    # STEP 12: definitions, gating checks (before export!), plots, and export
     # ======================================================================================
+    seq.set_definition(key='Name', value='epi_se_rs_fatsat' if fat_sat else 'epi_se_rs')
+    seq.set_definition(key='FOV', value=[fovX, fovY, slice_thickness])
+    seq.set_definition(key='SliceThickness', value=slice_thickness)
+    seq.set_definition(key='NSlices', value=n_slices)
+    seq.set_definition(key='SliceGapFactor', value=slice_gap_factor)
+    seq.set_definition(key='Nx', value=n_x)
+    seq.set_definition(key='Ny', value=n_y)
+    seq.set_definition(key='TE', value=te_realized)
+    seq.set_definition(key='TR', value=tr_realized)
+    seq.set_definition(key='PartialFourier', value=part_fourier)
+    seq.set_definition(key='NyMeasured', value=nYmeas)
+    seq.set_definition(key='NyBeforeCenter', value=nYpre)
+    seq.set_definition(key='RampSampling', value=ramp_sampling)
+    seq.set_definition(key='ROduration', value=roDur)
+    seq.set_definition(key='NavigatorLines', value=nNav)
+    seq.set_definition(key='NVolumes', value=n_vols)
+    if multi_vol:
+        # BValue reflects volume 0 so single-volume tools (e.g. check_seq.py) stay consistent;
+        # full protocol table is stored in BValues and exported to FSL bvals/bvecs.
+        seq.set_definition(key='BValue', value=float(vol_bvals[0]))
+        seq.set_definition(key='BValues', value=[float(b) for b in vol_bvals])
+        if vol_bvals[0] > 0:
+            seq.set_definition(key='DiffusionDirection', value=list(vol_bvecs[0]))
+    else:
+        seq.set_definition(key='BValue', value=float(b_value))
+        seq.set_definition(key='DiffusionDirection', value=list(single_dir_def))
+    seq.set_definition(key='B0', value=b0)
+    seq.set_definition(key='FatSat', value=int(fat_sat))
+    if fat_sat:
+        seq.set_definition(key='FatSatPPM', value=fat_ppm)
+        seq.set_definition(key='FatSatOffsetHz', value=fat_offset)
+
+    # Gate export on timing and multi-volume diffusion checks so invalid files are never written.
     ok, error_report = seq.check_timing()
     if ok:
         print('Timing check passed successfully')
     else:
-        print('Timing check failed. Error listing follows:')
-        for e in error_report:
-            print(e)
+        msg = '\n'.join(str(e) for e in error_report[:10])
+        raise RuntimeError(f'Timing check failed ({len(error_report)} errors):\n{msg}')
+
+    if multi_vol:
+        print('\nVerifying multi-volume diffusion waveforms:')
+        verify_multivolume_bvalues(seq, vol_bvals, vol_bvecs, te_realized, n_slices)
 
     if test_report:
         print(seq.test_report())
@@ -739,34 +957,6 @@ def main(
 
         show_or_save('SE-EPI-FatSat')
 
-    seq.set_definition(key='Name', value='epi_se_rs_fatsat' if fat_sat else 'epi_se_rs')
-    seq.set_definition(key='FOV', value=[fovX, fovY, slice_thickness])
-    seq.set_definition(key='SliceThickness', value=slice_thickness)
-    seq.set_definition(key='NSlices', value=n_slices)
-    seq.set_definition(key='SliceGapFactor', value=slice_gap_factor)
-    seq.set_definition(key='Nx', value=n_x)
-    seq.set_definition(key='Ny', value=n_y)
-    seq.set_definition(key='TE', value=te_val)
-    seq.set_definition(key='TR', value=tr_realized)
-    seq.set_definition(key='PartialFourier', value=part_fourier)
-    seq.set_definition(key='NyMeasured', value=nYmeas)
-    seq.set_definition(key='NyBeforeCenter', value=nYpre)
-    seq.set_definition(key='RampSampling', value=ramp_sampling)
-    seq.set_definition(key='ROduration', value=roDur)
-    seq.set_definition(key='NavigatorLines', value=nNav)
-    seq.set_definition(key='NVolumes', value=n_vols)
-    if multi_vol:
-        seq.set_definition(key='BValue', value=float(np.max(vol_bvals)))
-        seq.set_definition(key='BValues', value=[float(b) for b in vol_bvals])
-    else:
-        seq.set_definition(key='BValue', value=float(b_value))
-        seq.set_definition(key='DiffusionDirection', value=list(vol_bvecs[0]))
-    seq.set_definition(key='B0', value=b0)
-    seq.set_definition(key='FatSat', value=int(fat_sat))
-    if fat_sat:
-        seq.set_definition(key='FatSatPPM', value=fat_ppm)
-        seq.set_definition(key='FatSatOffsetHz', value=fat_offset)
-
     if export_fsl_dir is not None:
         out_dir = Path(export_fsl_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -780,10 +970,6 @@ def main(
         Path(seq_filename).parent.mkdir(parents=True, exist_ok=True)
         seq.write(seq_filename)
         print(f'written: {seq_filename}')
-
-    if multi_vol:
-        print('\nVerifying multi-volume diffusion waveforms:')
-        verify_multivolume_bvalues(seq, vol_bvals, vol_bvecs, te_val, n_slices)
 
     return seq
 
@@ -835,12 +1021,13 @@ if __name__ == '__main__':
     if args.bvals is not None and args.bvals_file is not None:
         parser.error('Specify at most one of --bvals and --bvals-file')
 
-    bvals_arg = args.bvals
-    if args.bvals_file is not None:
-        bvals_arg = np.atleast_1d(np.loadtxt(args.bvals_file, dtype=float)).ravel()
-    bvecs_arg = np.loadtxt(args.bvecs_file, dtype=float) if args.bvecs_file is not None else None
+    is_multivol_cli = (args.bvals is not None) or (args.bvals_file is not None)
+    if not is_multivol_cli and (args.bvecs_file is not None or args.cycle_dirs):
+        parser.error('--bvecs-file and --cycle-dirs require --bvals or --bvals-file')
 
-    if bvals_arg is not None:
+    if is_multivol_cli:
+        bvals_arg = args.bvals if args.bvals is not None else _load_fsl_bvals(args.bvals_file)
+        bvecs_arg = np.loadtxt(args.bvecs_file, dtype=float) if args.bvecs_file is not None else None
         out_dir = args.out_dir if args.out_dir is not None else (ROOT / 'tools' / 'export' / 'multivol')
         main(
             plot=not args.no_plot,
@@ -848,6 +1035,7 @@ if __name__ == '__main__':
             write_seq=True,
             b_values=bvals_arg,
             b_vecs=bvecs_arg,
+            bvecs_layout='fsl',
             cycle_dirs=args.cycle_dirs,
             export_fsl_dir=out_dir,
             b0=args.b0,
@@ -869,8 +1057,8 @@ if __name__ == '__main__':
         tr=args.tr,
         fat_sat=not args.no_fat_sat,
     )
-    if args.out_dir is None:
-        print()
-        check_milestone = 4 if args.b_value > 0 else 0
-        n_fail = run_check(args.out, milestone=check_milestone)
-        sys.exit(1 if n_fail else 0)
+    seq_to_check = (args.out_dir / 'sequence.seq') if args.out_dir is not None else Path(args.out)
+    print()
+    check_milestone = 4 if args.b_value > 0 else 0
+    n_fail = run_check(str(seq_to_check), milestone=check_milestone)
+    sys.exit(1 if n_fail else 0)
