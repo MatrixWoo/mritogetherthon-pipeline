@@ -1,0 +1,20 @@
+
+MRI TogetherThon - Day 2 Task 4
+Hardware Delay and Nyquist Ghost Correction
+
+Ground-truth hardware delay: 3.0 us
+Estimated readout delay: 3.1667 us
+Delay estimation error: 5.56%
+Estimated even-odd phase error: 0.0006 rad
+
+GSR before correction: 0.929169
+GSR after correction: 0.118284
+Ghost reduction: 87.27%
+
+Signal ROI: [8:120, 18:47]
+Ghost ROI: [8:120, 0:14] + [8:120, 50:64]
+
+Conclusion:
+Hardware-delay correction substantially reduced
+the N/2 Nyquist ghost artifact in the simulated
+flow-only placenta acquisition.

@@ -1,0 +1,4 @@
+[deps]
+KomaMRIBase = "d0bc0b20-b151-4d03-b2a4-6ca51751cb9c"
+KomaMRIFiles = "fcf631a6-1c7e-4e88-9e64-b8888386d9dc"
+MAT = "23992714-dd62-5051-b70f-ba57cb901cac"
